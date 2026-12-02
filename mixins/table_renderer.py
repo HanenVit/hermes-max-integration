@@ -51,6 +51,14 @@ def _chromium_browsers_installed() -> bool:
         return False
     return any(p.name.startswith("chromium") and p.is_dir() for p in root.iterdir())
 
+def _pillow_font_has_cyrillic(font) -> bool:
+    """True when the face has a real ``Щ`` glyph (a missing glyph has no mask)."""
+    try:
+        return font.getmask("Щ").getbbox() is not None
+    except (AttributeError, OSError):
+        return False
+
+
 class TableRendererMixin(MaxBaseMixin):
     """Mixin for rendering Markdown tables."""
 
@@ -493,6 +501,59 @@ class TableRendererMixin(MaxBaseMixin):
                     tail,
                 )
 
+    @staticmethod
+    def _pillow_font_tuple(font_size: int, header_size: int):
+        """Pick (regular, bold, italic, mono) Pillow fonts that can draw Cyrillic.
+
+        Order: Linux DejaVu → macOS system fonts (Supplemental + Menlo) →
+        matplotlib-bundled DejaVu (lazy) → Windows Segoe UI/Consolas. A candidate
+        is accepted only if its regular face has a real ``Щ`` glyph, so a font
+        without Cyrillic is skipped instead of silently rendering boxes. Returns
+        ``(None, None, None, None)`` when nothing qualifies; the caller falls
+        back to Pillow's default font at the requested size.
+        """
+        from PIL import ImageFont
+
+        supp = "/System/Library/Fonts/Supplemental/"
+        candidates = [
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+            (supp + "Arial.ttf", supp + "Arial Bold.ttf",
+             supp + "Arial Italic.ttf", "/System/Library/Fonts/Menlo.ttc"),
+            (supp + "Helvetica.ttf", supp + "Helvetica.ttc",
+             supp + "HelveticaOblique.ttf", "/System/Library/Fonts/Menlo.ttc"),
+            None,  # placeholder for the lazy matplotlib path
+            ("C:\\Windows\\Fonts\\segoeui.ttf",
+             "C:\\Windows\\Fonts\\segoeuib.ttf",
+             "C:\\Windows\\Fonts\\segoeuii.ttf",
+             "C:\\Windows\\Fonts\\consola.ttf"),
+        ]
+        for candidate in candidates:
+            try:
+                if candidate is None:
+                    import matplotlib as _mpl
+                    _mpl_dir = os.path.dirname(_mpl.__file__)
+                    candidate = (
+                        os.path.join(_mpl_dir, "mpl-data", "fonts", "ttf", "DejaVuSans.ttf"),
+                        os.path.join(_mpl_dir, "mpl-data", "fonts", "ttf", "DejaVuSans-Bold.ttf"),
+                        os.path.join(_mpl_dir, "mpl-data", "fonts", "ttf", "DejaVuSerif.ttf"),
+                        os.path.join(_mpl_dir, "mpl-data", "fonts", "ttf", "DejaVuSansMono.ttf"),
+                    )
+                font = ImageFont.truetype(candidate[0], font_size)
+                if not _pillow_font_has_cyrillic(font):
+                    continue  # no Cyrillic glyph in this face
+                return (
+                    font,
+                    ImageFont.truetype(candidate[1], header_size),
+                    ImageFont.truetype(candidate[2], font_size),
+                    ImageFont.truetype(candidate[3], max(10, font_size - 4)),
+                )
+            except (OSError, ImportError):
+                continue
+        return (None, None, None, None)
+
     async def _render_table_as_image(self, table_lines: list) -> str | None:
         """Render pipe-delimited table lines as a clean PNG and upload to MAX.
 
@@ -600,53 +661,25 @@ class TableRendererMixin(MaxBaseMixin):
             return None
 
         # ── Layout ────────────────────────────────────────────────────
-        CELL_PAD_X = 22
-        CELL_PAD_Y = 14
+        # Everything is drawn at 2x and never downsampled: MAX shows the PNG
+        # at chat width on phones, so an 18 px cell font is ~9 device px there.
+        # A 2x canvas keeps the same column proportions while the glyphs stay
+        # legible (the accepted 2026-12-01 sample was a 1440 px wide PNG).
+        SCALE = 2
+        CELL_PAD_X = 22 * SCALE // 2
+        CELL_PAD_Y = 14 * SCALE // 2
         LINE_WIDTH = 2
-        FONT_SIZE = 18
-        HEADER_FONT_SIZE = 20
+        FONT_SIZE = 18 * SCALE
+        HEADER_FONT_SIZE = 20 * SCALE
 
-        # ── Font resolution: try multiple locations ──
-        # 1) Linux standard path (Debian/Ubuntu dejavu-fonts package)
-        # 2) matplotlib-bundled DejaVu (lazy — avoids ImportError if absent)
-        # 3) Windows system fonts (Segoe UI + Consolas, ship with Windows)
-        # 4) Pillow built-in default (no Cyrillic support)
-        _font_candidates = [
-            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-             "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
-             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
-            None,  # placeholder for lazy matplotlib path
-            ("C:\\Windows\\Fonts\\segoeui.ttf",
-             "C:\\Windows\\Fonts\\segoeuib.ttf",
-             "C:\\Windows\\Fonts\\segoeuii.ttf",
-             "C:\\Windows\\Fonts\\consola.ttf"),
-        ]
-        font = font_bold = font_italic = font_code = None
-        for candidate in _font_candidates:
-            try:
-                if candidate is None:
-                    # Lazy: only try matplotlib import now
-                    import matplotlib as _mpl
-                    _mpl_dir = os.path.dirname(_mpl.__file__)
-                    candidate = (
-                        os.path.join(_mpl_dir, "mpl-data", "fonts", "ttf", "DejaVuSans.ttf"),
-                        os.path.join(_mpl_dir, "mpl-data", "fonts", "ttf", "DejaVuSans-Bold.ttf"),
-                        os.path.join(_mpl_dir, "mpl-data", "fonts", "ttf", "DejaVuSerif.ttf"),
-                        os.path.join(_mpl_dir, "mpl-data", "fonts", "ttf", "DejaVuSansMono.ttf"),
-                    )
-                font = ImageFont.truetype(candidate[0], FONT_SIZE)
-                font_bold = ImageFont.truetype(candidate[1], HEADER_FONT_SIZE)
-                font_italic = ImageFont.truetype(candidate[2], FONT_SIZE)
-                font_code = ImageFont.truetype(candidate[3], FONT_SIZE - 2)
-                break  # all four loaded successfully
-            except (OSError, ImportError):
-                continue
+        font, font_bold, font_italic, font_code = self._pillow_font_tuple(
+            FONT_SIZE, HEADER_FONT_SIZE,
+        )
         if font is None:
-            font = ImageFont.load_default()
-            font_bold = font
+            font = ImageFont.load_default(size=FONT_SIZE)
+            font_bold = ImageFont.load_default(size=HEADER_FONT_SIZE)
             font_italic = font
-            font_code = font
+            font_code = ImageFont.load_default(size=FONT_SIZE - 2 * SCALE)
 
         from PIL import ImageDraw as _ImageDraw
         _tmp_img = Image.new("RGB", (1, 1))
@@ -704,20 +737,27 @@ class TableRendererMixin(MaxBaseMixin):
             return tokens
 
         def _break_word(word: str, sty: str, avail: int) -> list:
-            """Break a single word into character-level token lines when it overflows avail."""
+            """Break a single word into whole pieces when it overflows avail.
+
+            Each piece is ONE token. Returning per-character tokens made the
+            draw loop append a space advance after every character (it measures
+            ``word + ' '`` for every non-final token), so a broken path was
+            letter-spaced to ~2x its width, ran past the canvas edge and was
+            silently clipped — half of a long ``~/.hermes/...`` path vanished.
+            """
             lines = []
             cur = []
-            cur_w = 0
+            cur_w = 0.0
             for ch in word:
-                cw = _seg_width(ch, sty)
+                cw = float(_tmp_draw.textlength(ch, font=_seg_font(sty)))
                 if cur_w + cw > avail and cur:
-                    lines.append(cur)
+                    lines.append([("".join(cur), sty)])
                     cur = []
-                    cur_w = 0
-                cur.append((ch, sty))
+                    cur_w = 0.0
+                cur.append(ch)
                 cur_w += cw
             if cur:
-                lines.append(cur)
+                lines.append([("".join(cur), sty)])
             return lines
 
         def _wrap_md_text(cell_text: str, max_px_width: int) -> list:
@@ -802,12 +842,13 @@ class TableRendererMixin(MaxBaseMixin):
                     this_font = font_bold if ri == 0 else font
                     txt_w = int(_tmp_draw.textlength(plain_text, font=this_font))
                     max_px = max(max_px, txt_w)
-            col_w = min(max_px + CELL_PAD_X * 2 + 5, 400)
+            col_w = min(max_px + CELL_PAD_X * 2 + 5, 400 * SCALE)
             px_widths.append(col_w)
-        # Cap total width at 1200px for mobile retina
+        # Cap total width at 1200px * SCALE for mobile retina
         total_w = sum(px_widths) + LINE_WIDTH * (ncols + 1)
-        if total_w > 1200:
-            scale = 1200 / total_w
+        max_w = 1200 * SCALE
+        if total_w > max_w:
+            scale = max_w / total_w
             px_widths = [max(w, int(w * scale)) for i, w in enumerate(px_widths)]
             total_w = sum(px_widths) + LINE_WIDTH * (ncols + 1)
 
