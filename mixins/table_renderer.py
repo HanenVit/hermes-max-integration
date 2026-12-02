@@ -451,7 +451,7 @@ class TableRendererMixin(MaxBaseMixin):
         """
         import hashlib
 
-        version = "v4" if engine == "pillow" else "v2"
+        version = "v5" if engine == "pillow" else "v2"
         digest = hashlib.md5(
             f"{engine}:{version}:{table_lines}".encode(), usedforsecurity=False
         ).hexdigest()[:12]
@@ -762,6 +762,23 @@ class TableRendererMixin(MaxBaseMixin):
                 for row in token_rows
             )
             preferred_widths.append(math.ceil(widest) + pad)
+        # A split header word reads as a typo ("Инструмен" + "т"), so a squeezed
+        # column keeps at least its longest header word, within reason.
+        header_cap = 8 * HEADER_FONT_SIZE + pad
+        header_min = [
+            min(
+                max(
+                    (
+                        math.ceil(_advance(word, face))
+                        for word, face in token_rows[0][ci]
+                    ),
+                    default=0,
+                )
+                + pad,
+                header_cap,
+            )
+            for ci in range(ncols)
+        ]
         groups = []
         start, min_width = 0, LINE_WIDTH
         for ci, width in enumerate(preferred_widths):
@@ -784,12 +801,42 @@ class TableRendererMixin(MaxBaseMixin):
                 preferred = [min(width, budget) for width in preferred_widths[start:stop]]
                 widths = preferred
                 if sum(preferred) > budget:
-                    # Do not shrink naturally short columns. Divide the available
-                    # space among the others in proportion to their unmet demand.
-                    floors = [min(width, floor) for width in preferred]
+                    # Do not shrink naturally short columns, and never below a
+                    # column's header word. Divide the available space among
+                    # the others in proportion to their unmet demand.
+                    floors = [
+                        min(max(min(width, floor), header_min[start + ci]), width)
+                        for ci, width in enumerate(preferred)
+                    ]
+                    if sum(floors) >= budget:
+                        floors = [min(width, floor) for width in preferred]
                     slack = budget - sum(floors)
                     demand = sum(preferred) - sum(floors)
                     widths = [lo + (hi - lo) * slack // demand for lo, hi in zip(floors, preferred)]
+
+                    def _max_lines(ci: int, w: int) -> int:
+                        return max(len(_wrap(row[ci], w)) for row in token_rows)
+
+                    # Reclaim slack that buys no line: a column that wraps into as
+                    # many lines at its floor keeps only the floor, and the freed
+                    # space goes to the columns that still gain from it.
+                    gains = [
+                        ci
+                        for ci in range(len(widths))
+                        if widths[ci] > floors[ci]
+                        and _max_lines(start + ci, widths[ci]) < _max_lines(start + ci, floors[ci])
+                    ]
+                    if gains and len(gains) < len(widths):
+                        g_demand = sum(preferred[ci] - floors[ci] for ci in gains)
+                        widths = [
+                            floors[ci]
+                            + (
+                                (preferred[ci] - floors[ci]) * slack // g_demand
+                                if ci in gains
+                                else 0
+                            )
+                            for ci in range(len(widths))
+                        ]
                 wrapped = [
                     [_wrap(cell, width) for cell, width in zip(row[start:stop], widths)]
                     for row in token_rows

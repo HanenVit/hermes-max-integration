@@ -411,3 +411,31 @@ def test_broken_mono_word_is_not_letter_spaced_or_clipped(monkeypatch, tmp_path)
     assert text_x, "no text drawn"
     gap = border_x - max(text_x)
     assert gap >= 11, f"text runs to within {gap}px of the right border (clipped?)"
+
+
+def test_squeezed_column_keeps_header_word_on_one_line(monkeypatch, tmp_path):
+    """A column narrowed by a long neighbour must not split its header word.
+
+    Live 2026-12-02: ``Инструмент`` came out as ``Инструмен`` + ``т`` because the
+    shrink step treated the first column as wide and cut it below the bold
+    header's own width.
+    """
+    hdr_bg = (0x1E, 0x29, 0x3B)
+    out = _pillow_render(monkeypatch, tmp_path, REAL_TABLE)
+    with Image.open(out) as im:
+        rgb = im.convert("RGB")
+        column = [rgb.getpixel((1, y)) for y in range(rgb.height)]
+    # Background runs down the left edge; 1-2 px separator lines are skipped.
+    runs, start = [], 0
+    for y in range(1, len(column) + 1):
+        if y == len(column) or column[y] != column[start]:
+            if y - start > 3:
+                runs.append((column[start], y - start))
+            start = y
+    assert runs[0][0] == hdr_bg
+    header_h = runs[0][1]
+    single_line_h = runs[-1][1]  # "Koinju MCP | OAuth | https://mcp.koinju.io/mcp" fits
+    assert abs(header_h - single_line_h) <= 2, f"header wraps: {header_h}px vs {single_line_h}px"
+    # The header's extra room is not taken from the path column: both path rows
+    # wrap to two lines, as in the approved sample.
+    assert runs[1][1] == runs[2][1], f"path rows differ: {runs[1][1]}px vs {runs[2][1]}px"
