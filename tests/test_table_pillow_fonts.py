@@ -13,10 +13,11 @@ from pathlib import Path
 
 import httpx
 import pytest
+from max.mixins import media_upload
+from max.mixins import table_renderer as tr
 from PIL import Image, ImageDraw
 
 import adapter
-from max.mixins import media_upload, table_renderer as tr
 
 TABLE_LINES = [
     "| Инструмент | Окружение |",
@@ -472,12 +473,12 @@ async def test_shaped_code_span_wraps_like_the_exact_walk(monkeypatch, offline_p
     text. Shaping is simulated so the test runs on non-RAQM Pillow too."""
     real = ImageDraw.ImageDraw.textlength
 
-    def shaped(self, text, font=None, *args, **kwargs):
+    def shaped(self, text, *args, **kwargs):
         if "\u0301" in text:
             if text == "\u0301":  # a lone mark still takes an advance
-                return real(self, "a", font=font, *args, **kwargs)
-            return real(self, text.replace("\u0301", ""), font=font, *args, **kwargs)
-        return real(self, text, font=font, *args, **kwargs)
+                return real(self, "a", *args, **kwargs)
+            return real(self, text.replace("\u0301", ""), *args, **kwargs)
+        return real(self, text, *args, **kwargs)
 
     monkeypatch.setattr(ImageDraw.ImageDraw, "textlength", shaped)
     cell = "`" + "a\u0301" * 49 + "`"
@@ -493,10 +494,10 @@ def test_proportional_long_word_is_measured_at_every_step(monkeypatch, tmp_path)
     calls = []
     real = ImageDraw.ImageDraw.textlength
 
-    def counting(self, text, font=None, *args, **kwargs):
+    def counting(self, text, *args, **kwargs):
         if "W" in text and len(text) > 1:
             calls.append(len(text))
-        return real(self, text, font=font, *args, **kwargs)
+        return real(self, text, *args, **kwargs)
 
     monkeypatch.setattr(ImageDraw.ImageDraw, "textlength", counting)
     _pillow_render(monkeypatch, tmp_path, ["| Name |", "|---|", f"| {'W' * 90} |"])

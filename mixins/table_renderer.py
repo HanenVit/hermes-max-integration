@@ -853,9 +853,9 @@ class TableRendererMixin(MaxBaseMixin):
                     demand = sum(preferred) - sum(floors)
                     widths = [lo + (hi - lo) * slack // demand for lo, hi in zip(floors, preferred)]
 
-                    def _panel_lines(ws) -> int:
+                    def _panel_lines(ws, first) -> int:
                         return sum(
-                            max(len(_lines(start + ci, ri, w)) for ci, w in enumerate(ws))
+                            max(len(_lines(first + ci, ri, w)) for ci, w in enumerate(ws))
                             for ri in range(len(token_rows))
                         )
 
@@ -863,7 +863,7 @@ class TableRendererMixin(MaxBaseMixin):
                     # column at its floor and keep that whenever the panel does not
                     # grow. The header floor still keeps the column's word whole.
                     if squeeze:
-                        score = _panel_lines(widths)
+                        score = _panel_lines(widths, start)
                         for ci in range(len(widths)):
                             if widths[ci] <= floors[ci]:
                                 continue
@@ -880,7 +880,7 @@ class TableRendererMixin(MaxBaseMixin):
                                         preferred[j],
                                         widths[j] + freed * (preferred[j] - floors[j]) // o_demand,
                                     )
-                            cand_score = _panel_lines(cand)
+                            cand_score = _panel_lines(cand, start)
                             if cand_score <= score:
                                 widths, score = cand, cand_score
                 wrapped = [
