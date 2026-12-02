@@ -715,6 +715,16 @@ class TableRendererMixin(MaxBaseMixin):
         def _advance(text, face):
             return measure.textlength(text, font=face)
 
+        _char_w: dict = {}
+
+        def _char_advance(char, face):
+            key = (id(face), char)
+            w = _char_w.get(key)
+            if w is None:
+                w = _advance(char, face)
+                _char_w[key] = w
+            return w
+
         def _wrap(tokens, width):
             # Keep a little room before the horizontal padding for italic
             # overhang and bearings. Use the actual draw advances for spaces.
@@ -729,9 +739,16 @@ class TableRendererMixin(MaxBaseMixin):
                 if ww > avail:
                     # A wrapped piece is one draw token, so it gets no extra
                     # letter-spacing and no synthetic spaces inside a path.
-                    part = ""
+                    # Walk with cached per-character advances and confirm the fit
+                    # only near the boundary, so a long path costs a handful of
+                    # measurements instead of one per character.
+                    part, est = "", 0.0
                     for char in word:
-                        if part and _advance(part + char, face) > avail:
+                        est += _char_advance(char, face)
+                        near_fit = est > avail - 4 or len(part) % 8 == 0
+                        if part and face is not font_code and near_fit:
+                            est = _advance(part + char, face)
+                        if part and est > avail:
                             # Prefer a path separator when it is reasonably
                             # close to the fit boundary; otherwise split the
                             # long component without discarding any character.
@@ -739,6 +756,7 @@ class TableRendererMixin(MaxBaseMixin):
                             cut = pivot if 2 * pivot >= len(part) else len(part)
                             lines.append([(part[:cut], face)])
                             part = part[cut:]
+                            est = _advance(part + char, face)
                         part += char
                     word = part
                 current.append((word, face))
@@ -794,6 +812,18 @@ class TableRendererMixin(MaxBaseMixin):
         ) + 4
         panel_gap = CELL_PAD_Y
 
+        # Wrapping is the hot path (one textlength per character of a long code
+        # span); every trial of a plan re-asks the same cells at the same widths.
+        _wrap_cache: dict[tuple[int, int, int], list] = {}
+
+        def _lines(ci: int, ri: int, width: int) -> list:
+            key = (ci, ri, width)
+            cached = _wrap_cache.get(key)
+            if cached is None:
+                cached = _wrap(token_rows[ri][ci], width)
+                _wrap_cache[key] = cached
+            return cached
+
         def _plan(panel_groups, *, squeeze=True):
             panels = []
             for start, stop in panel_groups:
@@ -818,14 +848,15 @@ class TableRendererMixin(MaxBaseMixin):
 
                     def _panel_lines(ws) -> int:
                         return sum(
-                            max(len(_wrap(cell, w)) for cell, w in zip(row[start:stop], ws))
-                            for row in token_rows
+                            max(len(_lines(start + ci, ri, w)) for ci, w in enumerate(ws))
+                            for ri in range(len(token_rows))
                         )
 
                     # A share that does not lower the panel is handed on: try each
                     # column at its floor and keep that whenever the panel does not
                     # grow. The header floor still keeps the column's word whole.
                     if squeeze:
+                        score = _panel_lines(widths)
                         for ci in range(len(widths)):
                             if widths[ci] <= floors[ci]:
                                 continue
@@ -842,11 +873,12 @@ class TableRendererMixin(MaxBaseMixin):
                                         preferred[j],
                                         widths[j] + freed * (preferred[j] - floors[j]) // o_demand,
                                     )
-                            if _panel_lines(cand) <= _panel_lines(widths):
-                                widths = cand
+                            cand_score = _panel_lines(cand)
+                            if cand_score <= score:
+                                widths, score = cand, cand_score
                 wrapped = [
-                    [_wrap(cell, width) for cell, width in zip(row[start:stop], widths)]
-                    for row in token_rows
+                    [_lines(start + ci, ri, width) for ci, width in enumerate(widths)]
+                    for ri in range(len(token_rows))
                 ]
                 heights = [2 * CELL_PAD_Y + line_h * max(map(len, row)) for row in wrapped]
                 panel_width = sum(widths) + LINE_WIDTH * (len(widths) + 1)
