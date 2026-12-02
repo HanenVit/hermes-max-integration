@@ -739,24 +739,27 @@ class TableRendererMixin(MaxBaseMixin):
                 if ww > avail:
                     # A wrapped piece is one draw token, so it gets no extra
                     # letter-spacing and no synthetic spaces inside a path.
-                    # Walk with cached per-character advances and confirm the fit
-                    # only near the boundary, so a long path costs a handful of
-                    # measurements instead of one per character.
+                    # Advances are additive only for unshaped text (Menlo without
+                    # combining marks); RAQM-shaped runs (e.g. "a" + U+0301) and
+                    # kerned words are measured at every step, as before.
+                    additive = abs(sum(_char_advance(c, face) for c in word) - ww) <= 0.5
                     part, est = "", 0.0
                     for char in word:
-                        est += _char_advance(char, face)
-                        near_fit = est > avail - 4 or len(part) % 8 == 0
-                        if part and face is not font_code and near_fit:
-                            est = _advance(part + char, face)
-                        if part and est > avail:
+                        if additive:
+                            est += _char_advance(char, face)
+                            fits = est <= avail
+                        else:
+                            fits = not part or _advance(part + char, face) <= avail
+                        if part and not fits:
                             # Prefer a path separator when it is reasonably
                             # close to the fit boundary; otherwise split the
                             # long component without discarding any character.
                             pivot = part.rfind("/") + 1 if face is font_code else 0
                             cut = pivot if 2 * pivot >= len(part) else len(part)
                             lines.append([(part[:cut], face)])
+                            if additive:
+                                est -= sum(_char_advance(c, face) for c in part[:cut])
                             part = part[cut:]
-                            est = _advance(part + char, face)
                         part += char
                     word = part
                 current.append((word, face))

@@ -462,3 +462,26 @@ async def test_header_floor_keeps_png_that_plain_widths_fitted(offline_pillow_se
     _, uploads = await offline_pillow_send(lines)
     assert len(uploads) == 1  # the plain allocation renders 1198×6074
     assert uploads[0][0] <= 1200 and uploads[0][1] <= 7680, uploads
+
+
+@pytest.mark.asyncio
+async def test_shaped_code_span_wraps_like_the_exact_walk(monkeypatch, offline_pillow_send):
+    """Under RAQM a combining mark adds no advance, so per-character advances
+    are not additive; the wrap must then measure every step (as before) instead
+    of trusting the sum, which would add a line per cell and push the table to
+    text. Shaping is simulated so the test runs on non-RAQM Pillow too."""
+    real = ImageDraw.ImageDraw.textlength
+
+    def shaped(self, text, font=None, *args, **kwargs):
+        if "\u0301" in text:
+            if text == "\u0301":  # a lone mark still takes an advance
+                return real(self, "a", font=font, *args, **kwargs)
+            return real(self, text.replace("\u0301", ""), font=font, *args, **kwargs)
+        return real(self, text, font=font, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "textlength", shaped)
+    cell = "`" + "a\u0301" * 49 + "`"
+    lines = ["| Name |", "|---|", *(f"| {cell} |" for _ in range(50))]
+    _, uploads = await offline_pillow_send(lines)
+    assert len(uploads) == 1  # two lines per cell: 1200×6688
+    assert uploads[0][1] <= 7680, uploads
