@@ -485,3 +485,20 @@ async def test_shaped_code_span_wraps_like_the_exact_walk(monkeypatch, offline_p
     _, uploads = await offline_pillow_send(lines)
     assert len(uploads) == 1  # two lines per cell: 1200×6688
     assert uploads[0][1] <= 7680, uploads
+
+
+def test_proportional_long_word_is_measured_at_every_step(monkeypatch, tmp_path):
+    """Kerning can cancel across a word while moving where a prefix fits, so
+    only the monospace code face may trust per-character advances."""
+    calls = []
+    real = ImageDraw.ImageDraw.textlength
+
+    def counting(self, text, font=None, *args, **kwargs):
+        if "W" in text and len(text) > 1:
+            calls.append(len(text))
+        return real(self, text, font=font, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "textlength", counting)
+    _pillow_render(monkeypatch, tmp_path, ["| Name |", "|---|", f"| {'W' * 90} |"])
+    # The exact walk measures each growing prefix; an additive walk would not.
+    assert sum(1 for n in calls if n > 2) >= 60, len(calls)

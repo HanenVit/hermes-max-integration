@@ -739,10 +739,14 @@ class TableRendererMixin(MaxBaseMixin):
                 if ww > avail:
                     # A wrapped piece is one draw token, so it gets no extra
                     # letter-spacing and no synthetic spaces inside a path.
-                    # Advances are additive only for unshaped text (Menlo without
-                    # combining marks); RAQM-shaped runs (e.g. "a" + U+0301) and
-                    # kerned words are measured at every step, as before.
-                    additive = abs(sum(_char_advance(c, face) for c in word) - ww) <= 0.5
+                    # Advances are context-independent only for the monospace code
+                    # face without shaping (RAQM gives "a" + U+0301 one advance);
+                    # kerned proportional words are measured at every step, as
+                    # before: kerning can cancel across a word while moving where
+                    # a prefix fits.
+                    additive = face is font_code and abs(
+                        sum(_char_advance(c, face) for c in word) - ww
+                    ) <= 0.5
                     part, est = "", 0.0
                     for char in word:
                         if additive:
