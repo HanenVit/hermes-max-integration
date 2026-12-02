@@ -7,12 +7,16 @@ fallback, whose font list only knew Linux (DejaVu), matplotlib and Windows
 Cyrillic renders as blank boxes at an 18 px cell font — unreadable in MAX.
 """
 
+import hashlib
+import json
 from pathlib import Path
 
-from PIL import Image
+import httpx
+import pytest
+from PIL import Image, ImageDraw
 
 import adapter
-from mixins import table_renderer as tr
+from max.mixins import media_upload, table_renderer as tr
 
 TABLE_LINES = [
     "| Инструмент | Окружение |",
@@ -28,23 +32,205 @@ def _renderer():
     return inst
 
 
-def _pillow_render(monkeypatch, tmp_path: Path) -> Path:
-    """Run only the Pillow branch of ``_render_table_as_image`` and return the PNG."""
-    out = tmp_path / "pillow.png"
-    captured = {}
+def _pillow_render(monkeypatch, tmp_path: Path, lines=TABLE_LINES) -> Path:
+    """Use real Pillow layout and cache, with no network or auto-install."""
+    async def fake_upload(file_path, media_type):
+        assert media_type == "image"
+        return file_path
 
-    async def fake_upload(path, kind):
-        captured["path"] = path
-        return "token"
-
+    monkeypatch.delenv("MAX_AUTO_INSTALL_PLAYWRIGHT", raising=False)
     monkeypatch.setattr(tr, "_playwright_importable", lambda: False)
     inst = _renderer()
     inst._upload = fake_upload
-    inst._table_cache_path = lambda lines, engine: out
-    token = adapter.asyncio.run(inst._render_table_as_image(TABLE_LINES))
-    assert token == "token"
+    inst._table_image_dir = tmp_path
+    token = adapter.asyncio.run(inst._render_table_as_image(lines))
+    assert token is not None
+    out = Path(token)
     assert out.is_file()
     return out
+
+
+@pytest.fixture
+def offline_pillow_send(monkeypatch, tmp_path, max_config):
+    monkeypatch.delenv("MAX_AUTO_INSTALL_PLAYWRIGHT", raising=False)
+    monkeypatch.setattr(tr, "_playwright_importable", lambda: False)
+    inst = adapter.MaxAdapter(max_config)
+    inst._table_as_image = True
+    inst._table_image_dir = tmp_path
+    requests, uploads = [], []
+
+    def handle(request):
+        assert request.method == "POST"
+        requests.append((request.url.path, json.loads(request.content or b"{}")))
+        if request.url.path == "/uploads":
+            assert request.url.params["type"] == "image"
+            return httpx.Response(200, json={"url": "https://cdn.max.ru/upload"})
+        assert request.url.path == "/messages"
+        return httpx.Response(200, json={"message": {"message_id": "offline"}})
+
+    async def upload_to_cdn(session, url, path, media_type, *, admitted):
+        assert media_type == "image"
+        with Image.open(path) as im:
+            assert im.format == "PNG"
+            im.load()
+            uploads.append(im.size)
+        return 200, {"token": "pillow-token"}
+
+    monkeypatch.setattr(media_upload, "post_file", upload_to_cdn)
+
+    async def send(lines):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            inst._http_client = client
+            result = await inst.send("user:123", "\n".join(lines), voice_after_text=False)
+        assert result.success, result
+        return requests, uploads
+
+    return send
+
+
+@pytest.mark.asyncio
+async def test_pillow_tall_table_sends_text_without_canvas_or_upload(
+    monkeypatch, tmp_path, offline_pillow_send,
+):
+    cells = ["x" * 1500, *["x" * 50] * 4]
+    lines = ["| Name | Owner | Age | Tier | Plan |", "|---|---|---|---|---|",
+             "| " + " | ".join(f"`{cell}`" for cell in cells) + " |"]
+    allocations = []
+    new = Image.new
+
+    def trace(mode, size, *args, **kwargs):
+        allocations.append(size)
+        return new(mode, size, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "new", trace)
+    requests, uploads = await offline_pillow_send(lines)
+    assert allocations == [(1, 1)]  # text measurement is not a table canvas
+    assert not uploads
+    assert [path for path, _ in requests] == ["/messages"]
+    body = requests[0][1]
+    assert "attachments" not in body
+    assert body["text"] == adapter.MaxAdapter._render_table(lines)
+    data_row = body["text"].splitlines()[2].replace("\u200b", "")
+    assert [cell.strip(" `") for cell in data_row.split("|")[1:-1]] == cells
+    assert not list(tmp_path.glob("*.png"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("height", "short_rows", "wrapped_lines"), [(7680, 69, 48), (7681, 68, 50)])
+async def test_pillow_canvas_height_boundary(
+    monkeypatch, offline_pillow_send, height, short_rows, wrapped_lines,
+):
+    # Fix only row-height measurement so the exact boundary is portable across
+    # installed fonts. Keep actual advances, wrapping, drawing and PNG encoding.
+    from PIL import ImageFont
+
+    bbox = ImageFont.FreeTypeFont.getbbox
+
+    def fixed_ag(font, text, *args, **kwargs):
+        if text == "Ag":
+            return (0, 0, 50, 37)  # line_h = 41 with leading
+        return bbox(font, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageFont.FreeTypeFont, "getbbox", fixed_ag)
+    # Each code word fits the full column, but two words cannot fit together.
+    word = "`" + "X" * 36 + "`"
+    lines = ["| A |", "|---|", *["| X |"] * short_rows,
+             "| " + " ".join([word] * wrapped_lines) + " |"]
+    requests, uploads = await offline_pillow_send(lines)
+    if height == 7680:
+        assert uploads == [(1200, height)]
+        assert [path for path, _ in requests] == ["/uploads", "/messages"]
+    else:
+        assert not uploads
+        assert requests and all(path == "/messages" for path, _ in requests)
+        assert all("attachments" not in body for _, body in requests)
+        assert "".join(body["text"].split("\n", 1)[1] for _, body in requests) == (
+            adapter.MaxAdapter._render_table(lines)
+        )
+
+
+@pytest.mark.asyncio
+async def test_pillow_short_columns_share_one_panel_in_send(monkeypatch, offline_pillow_send):
+    headers = ["Name", "Owner", "Age", "Tier", "Plan", "Score"]
+    cells = [[f"Item{i:02}", "Ops", "28", "A", "Pro", str(i)] for i in range(50)]
+    lines = ["| " + " | ".join(headers) + " |", "|---|---|---|---|---|---|",
+             *("| " + " | ".join(row) + " |" for row in cells)]
+    drawn_headers, drawn_cells = [], []
+    text = ImageDraw.ImageDraw.text
+
+    def trace(draw, xy, value, *args, **kwargs):
+        if kwargs["fill"] == "#ffffff":
+            drawn_headers.append((xy[1], value))
+        else:
+            drawn_cells.append(value)
+        return text(draw, xy, value, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", trace)
+    requests, uploads = await offline_pillow_send(lines)
+    assert [path for path, _ in requests] == ["/uploads", "/messages"]
+    assert len(uploads) == 1
+    width, height = uploads[0]
+    assert width <= 1200 and height <= 7680, uploads
+    assert requests[-1][1]["attachments"] == [
+        {"type": "image", "payload": {"token": "pillow-token"}},
+    ]
+    assert [value for _, value in drawn_headers] == headers
+    assert len({y for y, _ in drawn_headers}) == 1  # all six share one header band
+    assert drawn_cells == [value for row in cells for value in row]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row_count", [8, 10])
+async def test_pillow_retries_fixed_groups_within_height_limit(
+    monkeypatch, tmp_path, offline_pillow_send, row_count,
+):
+    code = "X" * 150
+    row = "| " + " | ".join([f"`{code}`"] * 4 + ["1", "Archived"]) + " |"
+    lines = ["| A | B | C | D | I | F |", "|---|---|---|---|---|---|", *[row] * row_count]
+    allocations, header_bands = [], {}
+    new, text = Image.new, ImageDraw.ImageDraw.text
+
+    def trace_new(mode, size, *args, **kwargs):
+        allocations.append(size)
+        return new(mode, size, *args, **kwargs)
+
+    def trace_text(draw, xy, value, *args, **kwargs):
+        if kwargs["fill"] == "#ffffff":
+            header_bands.setdefault(xy[1], []).append(value)
+        return text(draw, xy, value, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "new", trace_new)
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", trace_text)
+    requests, uploads = await offline_pillow_send(lines)
+    if row_count == 8:
+        assert [path for path, _ in requests] == ["/uploads", "/messages"]
+        (size,) = uploads
+        assert size[0] <= 1200 and size[1] <= 7680
+        assert allocations == [(1, 1), size]
+        assert list(header_bands.values()) == [["A", "B", "C", "D", "I"], ["F"]]
+        assert requests[-1][1]["attachments"] == [
+            {"type": "image", "payload": {"token": "pillow-token"}},
+        ]
+    else:
+        assert allocations == [(1, 1)]
+        assert not uploads and not list(tmp_path.glob("*.png"))
+        assert requests and all(path == "/messages" for path, _ in requests)
+        assert all("attachments" not in body for _, body in requests)
+
+
+def test_pillow_ignores_v2_png_in_cache(monkeypatch, tmp_path):
+    digest = hashlib.md5(f"pillow:v2:{TABLE_LINES}".encode(), usedforsecurity=False)
+    stale = tmp_path / f"table_{digest.hexdigest()[:12]}.png"
+    Image.new("RGB", (1, 1)).save(stale)
+    original = stale.read_bytes()
+
+    fresh = _pillow_render(monkeypatch, tmp_path)
+    assert fresh != stale
+    with Image.open(fresh) as im:
+        assert im.format == "PNG" and im.width > 1
+        im.load()
+    assert stale.read_bytes() == original
+    assert _pillow_render(monkeypatch, tmp_path) == fresh
 
 
 def _resolve_pillow_fonts():
@@ -71,6 +257,86 @@ def test_pillow_png_is_large_and_decodable(monkeypatch, tmp_path):
         # 2x scale: the two-row sample table must be far above the old 18 px look.
         assert im.width >= 1000
         assert im.height >= 200
+
+
+CANARY_TABLE = [
+    "| Инструмент | Окружение |",
+    "|---|---|",
+    "| **Telegram MCP** v3.3.50 · Python 3.13 | `~/.hermes/local-runtime/telegram-mcp-v3.3.50/.venv` |",
+    "| **Scrapling** 0.5.2 · Python 3.11 | `~/.hermes/local-runtime/scrapling/venv` |",
+]
+
+
+def test_pillow_preview_matches_canary_type_scale(monkeypatch, tmp_path):
+    """At 360px, the rendered mono must match the approved canary scale."""
+    import os
+    import shutil
+
+    calls = []
+    text = ImageDraw.ImageDraw.text
+
+    def trace(draw, xy, value, *args, **kwargs):
+        calls.append((value, kwargs["font"]))
+        return text(draw, xy, value, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", trace)
+    out = _pillow_render(monkeypatch, tmp_path, CANARY_TABLE)
+    with Image.open(out) as im:
+        mono = next(face for value, face in calls if value.startswith("~/"))
+        assert mono.size * 360 / im.width >= 45 * 360 / 1440, im.size
+    pieces = [value for value, face in calls if face is mono]
+    assert pieces == [
+        "~/.hermes/local-runtime/", "telegram-mcp-v3.3.50/.venv",
+        "~/.hermes/local-runtime/", "scrapling/venv",
+    ]
+    if dump := os.environ.get("CANARY_TABLE_DUMP"):
+        with Path(dump).open("xb") as file, out.open("rb") as source:
+            shutil.copyfileobj(source, file)
+
+
+@pytest.mark.parametrize("ncols", [4, 5, 12])
+def test_wide_pillow_table_fits_preview_without_losing_cell_content(monkeypatch, tmp_path, ncols):
+    paths = [f"~/local-runtime/{chr(65 + i) * 24}/.venv/bin/python" for i in range(ncols)]
+    lines = [
+        "| " + " | ".join(f"Колонка {i + 1}" for i in range(ncols)) + " |",
+        "|" + "---|" * ncols,
+        "| " + " | ".join(f"`{path}`" for path in paths) + " |",
+    ]
+    text = ImageDraw.ImageDraw.text
+    line = ImageDraw.ImageDraw.line
+    pieces = []
+    dividers = []
+
+    def trace_text(draw, xy, value, *args, **kwargs):
+        if kwargs.get("fill") == "#0f172a":
+            font = kwargs["font"]
+            pieces.append((xy, value, font.size, draw.textbbox(xy, value, font=font)))
+        return text(draw, xy, value, *args, **kwargs)
+
+    def trace_line(draw, xy, *args, **kwargs):
+        (x0, y0), (x1, y1) = xy
+        if x0 == x1:
+            dividers.append((x0, y0, y1))
+        return line(draw, xy, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", trace_text)
+    monkeypatch.setattr(ImageDraw.ImageDraw, "line", trace_line)
+    out = _pillow_render(monkeypatch, tmp_path, lines)
+    with Image.open(out) as im:
+        assert im.width <= 1200, im.size
+        im.load()
+        remaining = iter(pieces)
+        for path in paths:
+            drawn = ""
+            while len(drawn) < len(path):
+                (x, y), value, size, (left, top, right, bottom) = next(remaining)
+                assert size * 360 / im.width >= 11.25
+                edge = min(edge for edge, y0, y1 in dividers if edge > x and y0 <= y < y1)
+                assert 0 <= left < right <= edge - 8
+                assert 0 <= top < bottom <= im.height
+                drawn += value
+            assert drawn == path
+        assert next(remaining, None) is None
 
 
 REAL_TABLE = [
@@ -101,7 +367,7 @@ def test_real_table_renders_at_2x(monkeypatch, tmp_path):
     assert adapter.asyncio.run(inst._render_table_as_image(REAL_TABLE)) == "token"
     with Image.open(out) as im:
         im = im.convert("L")
-        assert im.width >= 1200, im.size  # 2x canvas; wider than any 1x render
+        assert im.width <= 1200, im.size  # PNG fits the 360px preview type budget
         # Non-background pixels must dominate: a blank sheet means glyphs failed.
         hist = im.histogram()
         dark = sum(hist[:128])
