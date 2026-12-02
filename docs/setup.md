@@ -4,7 +4,7 @@ See [group access and ID discovery](group-access.md) for trusted/mixed groups an
 
 Minimum supported Core: **>=0.21.4**. Minimum supported Python: **>=3.12** (verified on Python 3.12 with minimum Core 0.21.4 and Python 3.14 with current Core; Python 3.11 is not supported). The exact released fixture `d337b736aa1e8ebecfab043842d13e4a2d2f48a3` uses Python 3.12 because that release requires Python >=3.11,<3.14. Later baseline/current fixtures use Python 3.14. The isolated minimum-Core candidate passed its full suite and dependency compatibility checks on 2026-10-13; the dated results and limits are recorded in [catalog acceptance evidence](specs/20261013-catalog-review-137501.md).
 
-The current suite collects **905 tests**; `python scripts/check-doc-claims.py` verifies this count. Collection is not a test pass and does not refresh historical candidate evidence.
+The current suite collects **1534 tests**; `python scripts/check-doc-claims.py` verifies this count. Collection is not a test pass and does not refresh historical candidate evidence.
 
 MAX agent replies containing only MEDIA markers receive the first filename through the public Core output hook before delivery. Direct attachment sends also use a filename, or `File` when unavailable; authored captions are preserved. See [caption contracts](specs/20261013-media-caption.md). Direct `hermes send` and cron paths without that hook still need text, for example `report.pdf MEDIA:/path/report.pdf`.
 
@@ -43,6 +43,9 @@ Expect `handler=plugin`, `reason=owner_picker_ready`, `dispatch_matches_policy=t
 | `MAX_GROUP_ALLOWED_CHATS` | ❌ | — | Groups allowed for bot |
 | `MAX_TABLE_AS_IMAGE` | ❌ | `false` | Render tables as PNG (HTML→PNG via Playwright, Pillow fallback) |
 | `MAX_AUTO_INSTALL_PLAYWRIGHT` | ❌ | `false` | Auto-install Playwright + Chromium on first render |
+| `MAX_VOICE_AFTER_TEXT` | ❌ | `false` | Voice the reply only after the text is delivered (Core's auto voice speaks first and makes the text wait for the whole synthesis) |
+| `MAX_VOICE_INBOUND_TTL` | ❌ | `1800` | Seconds a chat stays "voice-first" after an inbound voice message |
+| `MAX_VOICE_FAILURE_NOTICE` | ❌ | `false` | Post a short chat notice when the voice reply fails (Core only logs it) |
 | `MAX_HOME_CHANNEL` | ❌ | — | Default channel for cron/send_message |
 | `MAX_HOME_CHANNEL_NAME` | ❌ | — | Default channel name |
 | `MAX_CROSS_SESSION` | ❌ | `false` | Owner-only session picker with buttons, including MAX-only mode; disabled uses Core commands |
@@ -64,6 +67,8 @@ Expect `handler=plugin`, `reason=owner_picker_ready`, `dispatch_matches_policy=t
 | `MAX_INBOUND_MEDIA_MAX_ATTACHMENTS` | ❌ | `10` | Per-update attachment count limit |
 | `MAX_INBOUND_MEDIA_TIMEOUT` | ❌ | `30` | Inbound-media download timeout in seconds |
 | `MAX_INBOUND_MEDIA_CONCURRENCY` | ❌ | `4` | Inbound-media download concurrency |
+| `MAX_MEDIA_READY_ATTEMPTS` | ❌ | `8` | Outbound attachment readiness attempts (1–12); HTTP 400 attachment.not.ready only |
+| `MAX_MEDIA_READY_TIMEOUT` | ❌ | `90` | Readiness budget including POST time, seconds (0.1–300), after upload |
 
 ## Internal Constants
 
@@ -101,7 +106,10 @@ YAML keys are promoted to adapter `extra`; environment values take precedence.
 | `sessions_default_all` | `MAX_SESSIONS_DEFAULT_ALL` | All platforms by default, default false |
 | `home_channel` | `MAX_HOME_CHANNEL` | cron/send_message target |
 | `table_as_image` | `MAX_TABLE_AS_IMAGE` | Render markdown tables as PNG |
+| `voice_after_text` | `MAX_VOICE_AFTER_TEXT` | Voice the reply after the text is delivered |
 | `edit_throttle` | `MAX_EDIT_THROTTLE` | Minimum streaming-edit interval |
+| `media_ready_attempts` | `MAX_MEDIA_READY_ATTEMPTS` | Maximum attachment-not-ready send attempts (default 8, cap 12) |
+| `media_ready_timeout` | `MAX_MEDIA_READY_TIMEOUT` | Overall attachment-readiness budget in seconds (default 90, cap 300) |
 | `dedup_ttl` | `MAX_DEDUP_TTL` | Incoming-event deduplication TTL |
 | `overload_policy` | `MAX_OVERLOAD_POLICY` | Queue behavior under overload |
 | `download_allowed_hosts` | `MAX_DOWNLOAD_ALLOWED_HOSTS` | Strict operator download-host allowlist |
@@ -111,6 +119,10 @@ YAML keys are promoted to adapter `extra`; environment values take precedence.
 | `inbound_media_max_attachments` | `MAX_INBOUND_MEDIA_MAX_ATTACHMENTS` | Per-update attachment count limit |
 | `inbound_media_timeout` | `MAX_INBOUND_MEDIA_TIMEOUT` | Inbound-media download timeout |
 | `inbound_media_concurrency` | `MAX_INBOUND_MEDIA_CONCURRENCY` | Inbound-media download concurrency |
+
+`platforms.max.media_ready_attempts` and `platforms.max.media_ready_timeout`
+map to the corresponding `MAX_MEDIA_READY_*` variables above. Environment takes
+precedence. Invalid or below-minimum values use defaults; above-maximum values are capped.
 
 ## Connection Modes
 
