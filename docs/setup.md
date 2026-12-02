@@ -43,6 +43,9 @@ Expect `handler=plugin`, `reason=owner_picker_ready`, `dispatch_matches_policy=t
 | `MAX_GROUP_ALLOWED_CHATS` | ❌ | — | Groups allowed for bot |
 | `MAX_TABLE_AS_IMAGE` | ❌ | `false` | Render tables as PNG (HTML→PNG via Playwright, Pillow fallback) |
 | `MAX_AUTO_INSTALL_PLAYWRIGHT` | ❌ | `false` | Auto-install Playwright + Chromium on first render |
+| `MAX_VOICE_AFTER_TEXT` | ❌ | `false` | Voice the reply only after the text is delivered (Core's auto voice speaks first and makes the text wait for the whole synthesis) |
+| `MAX_VOICE_INBOUND_TTL` | ❌ | `1800` | Seconds a chat stays "voice-first" after an inbound voice message |
+| `MAX_VOICE_FAILURE_NOTICE` | ❌ | `false` | Post a short chat notice when the voice reply fails (Core only logs it) |
 | `MAX_HOME_CHANNEL` | ❌ | — | Default channel for cron/send_message |
 | `MAX_HOME_CHANNEL_NAME` | ❌ | — | Default channel name |
 | `MAX_CROSS_SESSION` | ❌ | `false` | Owner-only session picker with buttons, including MAX-only mode; disabled uses Core commands |
@@ -103,6 +106,7 @@ YAML keys are promoted to adapter `extra`; environment values take precedence.
 | `sessions_default_all` | `MAX_SESSIONS_DEFAULT_ALL` | All platforms by default, default false |
 | `home_channel` | `MAX_HOME_CHANNEL` | cron/send_message target |
 | `table_as_image` | `MAX_TABLE_AS_IMAGE` | Render markdown tables as PNG |
+| `voice_after_text` | `MAX_VOICE_AFTER_TEXT` | Voice the reply after the text is delivered |
 | `edit_throttle` | `MAX_EDIT_THROTTLE` | Minimum streaming-edit interval |
 | `media_ready_attempts` | `MAX_MEDIA_READY_ATTEMPTS` | Maximum attachment-not-ready send attempts (default 8, cap 12) |
 | `media_ready_timeout` | `MAX_MEDIA_READY_TIMEOUT` | Overall attachment-readiness budget in seconds (default 90, cap 300) |

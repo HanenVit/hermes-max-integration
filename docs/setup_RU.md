@@ -43,6 +43,9 @@ python scripts/check-session-routing.py --user-id OWNER_MAX_USER_ID --load-profi
 | `MAX_GROUP_ALLOWED_CHATS` | ❌ | — | Группы, в которых боту разрешено работать |
 | `MAX_TABLE_AS_IMAGE` | ❌ | `false` | Рендерить таблицы в PNG (Playwright, запасной вариант Pillow) |
 | `MAX_AUTO_INSTALL_PLAYWRIGHT` | ❌ | `false` | Автоматически установить Playwright и Chromium при первом рендере |
+| `MAX_VOICE_AFTER_TEXT` | ❌ | `false` | Озвучивать ответ только после доставки текста (штатная озвучка Core идёт до текста и заставляет текст ждать весь синтез) |
+| `MAX_VOICE_INBOUND_TTL` | ❌ | `1800` | Сколько секунд чат считается «голосовым» после входящего голосового сообщения |
+| `MAX_VOICE_FAILURE_NOTICE` | ❌ | `false` | Короткое сообщение в чат, если озвучка не удалась (Core пишет об этом только в лог) |
 | `MAX_HOME_CHANNEL` | ❌ | — | Канал по умолчанию для cron/send_message |
 | `MAX_HOME_CHANNEL_NAME` | ❌ | — | Имя канала по умолчанию |
 | `MAX_CROSS_SESSION` | ❌ | `false` | Список сессий с кнопками для владельца, включая режим только MAX; выключено — команды Core |
@@ -103,6 +106,7 @@ python scripts/check-session-routing.py --user-id OWNER_MAX_USER_ID --load-profi
 | `sessions_default_all` | `MAX_SESSIONS_DEFAULT_ALL` | Все платформы по умолчанию, default false |
 | `home_channel` | `MAX_HOME_CHANNEL` | Получатель cron/send_message |
 | `table_as_image` | `MAX_TABLE_AS_IMAGE` | Рендерить Markdown-таблицы в PNG |
+| `voice_after_text` | `MAX_VOICE_AFTER_TEXT` | Озвучивать ответ после доставки текста |
 | `edit_throttle` | `MAX_EDIT_THROTTLE` | Минимальный интервал streaming-правок |
 | `media_ready_attempts` | `MAX_MEDIA_READY_ATTEMPTS` | Число попыток при неготовом вложении (по умолчанию 8, максимум 12) |
 | `media_ready_timeout` | `MAX_MEDIA_READY_TIMEOUT` | Общий бюджет ожидания вложения в секундах (по умолчанию 90, максимум 300) |
