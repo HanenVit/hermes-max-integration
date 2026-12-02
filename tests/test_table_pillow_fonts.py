@@ -92,7 +92,9 @@ def offline_pillow_send(monkeypatch, tmp_path, max_config):
 async def test_pillow_tall_table_sends_text_without_canvas_or_upload(
     monkeypatch, tmp_path, offline_pillow_send,
 ):
-    cells = ["x" * 1500, *["x" * 50] * 4]
+    # 2400 characters overflow every allocation; 1500 now fits as a 1194×7028 PNG
+    # once the slack of the four short columns is handed to the long one.
+    cells = ["x" * 2400, *["x" * 50] * 4]
     lines = ["| Name | Owner | Age | Tier | Plan |", "|---|---|---|---|---|",
              "| " + " | ".join(f"`{cell}`" for cell in cells) + " |"]
     allocations = []
@@ -439,3 +441,24 @@ def test_squeezed_column_keeps_header_word_on_one_line(monkeypatch, tmp_path):
     # The header's extra room is not taken from the path column: both path rows
     # wrap to two lines, as in the approved sample.
     assert runs[1][1] == runs[2][1], f"path rows differ: {runs[1][1]}px vs {runs[2][1]}px"
+
+
+@pytest.mark.asyncio
+async def test_reclaim_never_makes_the_table_taller(offline_pillow_send):
+    """Reclaimed slack must not add lines to repeated short rows."""
+    lines = ["| Note | Path |", "|---|---|", "| we use it at our lab | `" + "X" * 36 + "` |"]
+    lines += ["| we use it at work | - |"] * 60
+    _, uploads = await offline_pillow_send(lines)
+    assert len(uploads) == 1  # the plain allocation renders 1199×5380
+    assert uploads[0][1] <= 6000, uploads
+
+
+@pytest.mark.asyncio
+async def test_header_floor_keeps_png_that_plain_widths_fitted(offline_pillow_send):
+    """Raised floors alone must not push a fitting table to the text fallback."""
+    code = "`" + "X" * 21 + "`"
+    lines = ["| Configuration | B | C | D |", "|---|---|---|---|"]
+    lines += [f"| Yes | {code} | {code} | {code} |"] * 45
+    _, uploads = await offline_pillow_send(lines)
+    assert len(uploads) == 1  # the plain allocation renders 1198×6074
+    assert uploads[0][0] <= 1200 and uploads[0][1] <= 7680, uploads

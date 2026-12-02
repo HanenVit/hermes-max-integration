@@ -794,49 +794,56 @@ class TableRendererMixin(MaxBaseMixin):
         ) + 4
         panel_gap = CELL_PAD_Y
 
-        def _plan(panel_groups):
+        def _plan(panel_groups, *, squeeze=True):
             panels = []
             for start, stop in panel_groups:
                 budget = MAX_WIDTH - LINE_WIDTH * (stop - start + 1)
                 preferred = [min(width, budget) for width in preferred_widths[start:stop]]
                 widths = preferred
                 if sum(preferred) > budget:
-                    # Do not shrink naturally short columns, and never below a
-                    # column's header word. Divide the available space among
-                    # the others in proportion to their unmet demand.
-                    floors = [
-                        min(max(min(width, floor), header_min[start + ci]), width)
-                        for ci, width in enumerate(preferred)
-                    ]
-                    if sum(floors) >= budget:
-                        floors = [min(width, floor) for width in preferred]
+                    # Do not shrink naturally short columns. Divide the available
+                    # space among the others in proportion to their unmet demand.
+                    floors = [min(width, floor) for width in preferred]
+                    if squeeze:
+                        # Never below a column's header word, while that fits.
+                        raised = [
+                            min(max(lo, header_min[start + ci]), hi)
+                            for ci, (lo, hi) in enumerate(zip(floors, preferred))
+                        ]
+                        if sum(raised) < budget:
+                            floors = raised
                     slack = budget - sum(floors)
                     demand = sum(preferred) - sum(floors)
                     widths = [lo + (hi - lo) * slack // demand for lo, hi in zip(floors, preferred)]
 
-                    def _max_lines(ci: int, w: int) -> int:
-                        return max(len(_wrap(row[ci], w)) for row in token_rows)
+                    def _panel_lines(ws) -> int:
+                        return sum(
+                            max(len(_wrap(cell, w)) for cell, w in zip(row[start:stop], ws))
+                            for row in token_rows
+                        )
 
-                    # Reclaim slack that buys no line: a column that wraps into as
-                    # many lines at its floor keeps only the floor, and the freed
-                    # space goes to the columns that still gain from it.
-                    gains = [
-                        ci
-                        for ci in range(len(widths))
-                        if widths[ci] > floors[ci]
-                        and _max_lines(start + ci, widths[ci]) < _max_lines(start + ci, floors[ci])
-                    ]
-                    if gains and len(gains) < len(widths):
-                        g_demand = sum(preferred[ci] - floors[ci] for ci in gains)
-                        widths = [
-                            floors[ci]
-                            + (
-                                (preferred[ci] - floors[ci]) * slack // g_demand
-                                if ci in gains
-                                else 0
-                            )
-                            for ci in range(len(widths))
-                        ]
+                    # A share that does not lower the panel is handed on: try each
+                    # column at its floor and keep that whenever the panel does not
+                    # grow. The header floor still keeps the column's word whole.
+                    if squeeze:
+                        for ci in range(len(widths)):
+                            if widths[ci] <= floors[ci]:
+                                continue
+                            freed = widths[ci] - floors[ci]
+                            others = [
+                                j for j in range(len(widths)) if j != ci and widths[j] > floors[j]
+                            ]
+                            cand = list(widths)
+                            cand[ci] = floors[ci]
+                            if others:
+                                o_demand = sum(preferred[j] - floors[j] for j in others)
+                                for j in others:
+                                    cand[j] = min(
+                                        preferred[j],
+                                        widths[j] + freed * (preferred[j] - floors[j]) // o_demand,
+                                    )
+                            if _panel_lines(cand) <= _panel_lines(widths):
+                                widths = cand
                 wrapped = [
                     [_wrap(cell, width) for cell, width in zip(row[start:stop], widths)]
                     for row in token_rows
@@ -852,14 +859,16 @@ class TableRendererMixin(MaxBaseMixin):
                 return panels, canvas_height
             return None
 
-        plan = _plan(groups)
+        # The header-preserving squeeze goes first; the plain allocation keeps a
+        # PNG for tables whose raised floors alone would exceed the height limit.
+        plan = _plan(groups) or _plan(groups, squeeze=False)
         if plan is None:
             # Fixed groups can keep long columns together, sharing wrapped row
             # height instead of paying for those rows in separate panels.
             per_panel = (MAX_WIDTH - LINE_WIDTH) // (floor + LINE_WIDTH)
             fixed_groups = [(i, min(i + per_panel, ncols)) for i in range(0, ncols, per_panel)]
             if fixed_groups != groups:
-                plan = _plan(fixed_groups)
+                plan = _plan(fixed_groups) or _plan(fixed_groups, squeeze=False)
             if plan is None:
                 return None  # send() uses the existing text table fallback
 
