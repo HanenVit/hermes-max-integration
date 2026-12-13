@@ -258,10 +258,6 @@ class WebhookMixin(MaxBaseMixin):
                 self._set_fatal_error("webhook_register_failed", reason, retryable=retryable)
                 logger.error("MAX: webhook registration failed, not connected: %s", reason)
                 return False
-            # Read-only: MAX keeps a list of subscriptions, so an endpoint that
-            # is not ours must become visible in the log instead of staying
-            # invisible until an operator lists subscriptions by hand.
-            await self._warn_foreign_subscriptions()
 
         self._webhook_ready = True
         self._webhook_ready_reason = ""
@@ -269,6 +265,15 @@ class WebhookMixin(MaxBaseMixin):
         # Start poll loop for draining the queue
         self._poll_task = asyncio.create_task(self._queue_poll_loop())
         self._mark_connected()
+
+        if self._webhook_url:
+            # Read-only and deliberately off the critical path: readiness and
+            # the queue-drain loop must never wait for the subscription list.
+            # The task is tracked like the others, so `_shutdown_transport`
+            # cancels it before the HTTP client is closed.
+            self._foreign_subs_task = asyncio.create_task(self._warn_foreign_subscriptions())
+            self._foreign_subs_task.add_done_callback(self._background_tasks.discard)
+            self._background_tasks.add(self._foreign_subs_task)
         return True
 
     async def _register_webhook(self, secret: str) -> tuple[bool, str, bool]:
@@ -331,41 +336,43 @@ class WebhookMixin(MaxBaseMixin):
         and only the exception *type* is logged, so no transport text (which may
         carry a URL) reaches the log. Reported URLs are rendered without
         userinfo, query and fragment, as ``docs/security.md`` requires; the raw
-        value is used only for the own/foreign comparison.
+        value is used only for the own/foreign comparison. The whole check is
+        bounded by a single deadline, so a slow API cannot hold the task open.
         """
         try:
-            client = self._http_client
-            if client is None:
-                return
-            resp = await client.get(
-                f"{MAX_API_BASE}/subscriptions",
-                timeout=httpx.Timeout(5.0),
-            )
-            if resp.status_code != 200:
-                logger.debug(
-                    "MAX: foreign subscription check returned HTTP %s", resp.status_code
+            async with asyncio.timeout(5.0):
+                client = self._http_client
+                if client is None:
+                    return
+                resp = await client.get(
+                    f"{MAX_API_BASE}/subscriptions",
+                    timeout=httpx.Timeout(5.0),
                 )
-                return
-            payload = resp.json()
+                if resp.status_code != 200:
+                    logger.debug(
+                        "MAX: foreign subscription check returned HTTP %s", resp.status_code
+                    )
+                    return
+                payload = resp.json()
 
-            subs = payload.get("subscriptions") if isinstance(payload, dict) else None
-            if not isinstance(subs, list):
-                return
+                subs = payload.get("subscriptions") if isinstance(payload, dict) else None
+                if not isinstance(subs, list):
+                    return
 
-            own = str(self._webhook_url or "").strip()
-            for sub in subs:
-                if not isinstance(sub, dict):
-                    continue
-                url = str(sub.get("url") or "").strip()
-                if not url or url == own:
-                    continue
-                logger.warning(
-                    "MAX: foreign webhook subscription is still registered: %s (created %s). "
-                    "It is not this adapter's endpoint; inspect it and remove it manually "
-                    "if it is no longer yours.",
-                    _safe_subscription_url(url),
-                    _format_subscription_time(sub.get("time")),
-                )
+                own = str(self._webhook_url or "").strip()
+                for sub in subs:
+                    if not isinstance(sub, dict):
+                        continue
+                    url = str(sub.get("url") or "").strip()
+                    if not url or url == own:
+                        continue
+                    logger.warning(
+                        "MAX: foreign webhook subscription is still registered: %s (created %s). "
+                        "It is not this adapter's endpoint; inspect it and remove it manually "
+                        "if it is no longer yours.",
+                        _safe_subscription_url(url),
+                        _format_subscription_time(sub.get("time")),
+                    )
         except Exception as exc:  # noqa: BLE001 — a diagnostic must never break connect()
             logger.debug(
                 "MAX: foreign subscription check skipped (non-fatal): %s", type(exc).__name__

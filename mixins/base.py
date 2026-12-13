@@ -56,6 +56,7 @@ class MaxBaseMixin(BasePlatformAdapter):
     _running: bool
     _stop: asyncio.Event
     _background_tasks: set[asyncio.Task]
+    _foreign_subs_task: asyncio.Task | None
     _dm_user_ids: dict[str, str]
     _dm_chat_ids: dict[str, str]
     # Outbound transport recovery (implemented on MaxAdapter; declared here

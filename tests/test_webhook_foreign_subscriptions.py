@@ -11,9 +11,11 @@ Invariants pinned here:
 * a foreign subscription is reported with its URL and creation time;
 * nothing is deleted — removing a subscription is an external state change and
   stays an explicit operator decision;
-* the check is best effort: a failing or malformed list never breaks startup.
+* the check is best effort: a failing or malformed list never breaks startup;
+* the check never delays readiness — it runs in a tracked background task.
 """
 
+import asyncio
 import logging
 import socket
 
@@ -72,6 +74,13 @@ def _warnings(caplog) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
 
 
+async def _start_and_settle(a):
+    """Start the webhook and let the read-only check finish before assertions."""
+    assert await a._start_webhook() is True
+    assert a._foreign_subs_task is not None, "the check must be scheduled as a task"
+    await asyncio.wait_for(asyncio.shield(a._foreign_subs_task), timeout=5.0)
+
+
 @pytest.mark.asyncio
 async def test_foreign_subscription_is_reported_and_kept(monkeypatch, caplog):
     port = _free_port()
@@ -89,7 +98,7 @@ async def test_foreign_subscription_is_reported_and_kept(monkeypatch, caplog):
     )
     caplog.set_level(logging.WARNING)
     try:
-        assert await a._start_webhook() is True
+        await _start_and_settle(a)
     finally:
         await a.disconnect()
 
@@ -99,6 +108,39 @@ async def test_foreign_subscription_is_reported_and_kept(monkeypatch, caplog):
     assert not [c for c in calls if c[0] == "DELETE"], (
         "webhook startup must never delete a subscription"
     )
+    assert [c for c in calls if c[0] == "GET"] == [
+        ("GET", "https://platform-api2.max.ru/subscriptions")
+    ], "exactly one GET /subscriptions must follow the registration POST"
+
+
+@pytest.mark.asyncio
+async def test_every_foreign_entry_gets_its_own_warning(monkeypatch, caplog):
+    port = _free_port()
+    _documented_env(monkeypatch, port)
+    calls: list = []
+    a = _make_adapter()
+    second = "https://second.example.org/max/webhook"
+    a._http_client = httpx.AsyncClient(
+        transport=_mock_api(
+            calls,
+            subscriptions=[
+                {"url": FOREIGN_URL, "time": 1793000000000},
+                {"url": second, "time": 1793000000001},
+                {"url": WEBHOOK_URL, "time": 1793000000002},
+            ],
+        )
+    )
+    caplog.set_level(logging.WARNING)
+    try:
+        await _start_and_settle(a)
+    finally:
+        await a.disconnect()
+
+    foreign = [m for m in _warnings(caplog) if "foreign webhook subscription" in m]
+    assert len(foreign) == 2, "one WARNING per foreign entry, not one per list"
+    assert any(FOREIGN_URL in m for m in foreign)
+    assert any(second in m for m in foreign)
+    assert not [c for c in calls if c[0] == "DELETE"]
 
 
 @pytest.mark.asyncio
@@ -112,11 +154,12 @@ async def test_own_subscription_only_is_silent(monkeypatch, caplog):
     )
     caplog.set_level(logging.WARNING)
     try:
-        assert await a._start_webhook() is True
+        await _start_and_settle(a)
     finally:
         await a.disconnect()
 
     assert not [m for m in _warnings(caplog) if "foreign webhook subscription" in m]
+    assert not [c for c in calls if c[0] == "DELETE"]
 
 
 @pytest.mark.asyncio
@@ -130,13 +173,14 @@ async def test_entry_without_time_is_still_reported(monkeypatch, caplog):
     )
     caplog.set_level(logging.WARNING)
     try:
-        assert await a._start_webhook() is True
+        await _start_and_settle(a)
     finally:
         await a.disconnect()
 
     reported = [m for m in _warnings(caplog) if FOREIGN_URL in m]
     assert reported, "an entry without a usable time must still be reported"
     assert "unknown" in reported[0]
+    assert not [c for c in calls if c[0] == "DELETE"]
 
 
 @pytest.mark.asyncio
@@ -151,7 +195,7 @@ async def test_foreign_url_is_logged_without_userinfo_query_or_fragment(monkeypa
     )
     caplog.set_level(logging.WARNING)
     try:
-        assert await a._start_webhook() is True
+        await _start_and_settle(a)
     finally:
         await a.disconnect()
 
@@ -161,6 +205,7 @@ async def test_foreign_url_is_logged_without_userinfo_query_or_fragment(monkeypa
     for secret in ("s3cr3t", "querysecret", "user:", "@stale", "frag"):
         assert secret not in message, f"log must not carry {secret!r}"
     assert "https://stale.example.net/max/webhook" in message
+    assert not [c for c in calls if c[0] == "DELETE"]
 
 
 @pytest.mark.asyncio
@@ -175,7 +220,7 @@ async def test_unusable_time_never_breaks_startup(monkeypatch, caplog, bad_time)
     )
     caplog.set_level(logging.WARNING)
     try:
-        assert await a._start_webhook() is True
+        await _start_and_settle(a)
         assert a._webhook_ready is True
     finally:
         await a.disconnect()
@@ -184,6 +229,38 @@ async def test_unusable_time_never_breaks_startup(monkeypatch, caplog, bad_time)
     assert reported, "an entry with an unusable time must still be reported"
     assert "unknown" in reported[0]
     assert not [c for c in calls if c[0] == "DELETE"]
+
+
+class _SlowListTransport(httpx.AsyncBaseTransport):
+    """Answers registration at once and stalls the subscription list."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[str, str]] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.seen.append((request.method, request.url.path))
+        if request.method == "GET":
+            await asyncio.sleep(30)
+            return httpx.Response(200, json={"subscriptions": []})
+        return httpx.Response(200, json={"success": True})
+
+
+@pytest.mark.asyncio
+async def test_check_never_delays_readiness(monkeypatch):
+    """A slow subscription list must not hold back `_start_webhook()`."""
+    port = _free_port()
+    _documented_env(monkeypatch, port)
+    transport = _SlowListTransport()
+    a = _make_adapter()
+    a._http_client = httpx.AsyncClient(transport=transport)
+    try:
+        assert await asyncio.wait_for(a._start_webhook(), timeout=3.0) is True
+        assert a._webhook_ready is True, "readiness must not wait for the check"
+    finally:
+        await a.disconnect()
+
+    assert ("POST", "/subscriptions") in transport.seen
+    assert not any(method == "DELETE" for method, _ in transport.seen)
 
 
 @pytest.mark.parametrize(
@@ -235,7 +312,7 @@ async def test_unusable_list_never_breaks_startup(monkeypatch, caplog, list_resp
     )
     caplog.set_level(logging.WARNING)
     try:
-        assert await a._start_webhook() is True
+        await _start_and_settle(a)
         assert a._webhook_ready is True
     finally:
         await a.disconnect()
