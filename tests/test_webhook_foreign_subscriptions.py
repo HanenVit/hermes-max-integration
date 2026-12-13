@@ -19,6 +19,7 @@ import socket
 
 import httpx
 import pytest
+from max.mixins.webhook import _format_subscription_time, _safe_subscription_url
 
 import adapter
 
@@ -136,6 +137,81 @@ async def test_entry_without_time_is_still_reported(monkeypatch, caplog):
     reported = [m for m in _warnings(caplog) if FOREIGN_URL in m]
     assert reported, "an entry without a usable time must still be reported"
     assert "unknown" in reported[0]
+
+
+@pytest.mark.asyncio
+async def test_foreign_url_is_logged_without_userinfo_query_or_fragment(monkeypatch, caplog):
+    port = _free_port()
+    _documented_env(monkeypatch, port)
+    calls: list = []
+    a = _make_adapter()
+    leaky = "https://user:s3cr3t@stale.example.net/max/webhook?token=querysecret#frag"
+    a._http_client = httpx.AsyncClient(
+        transport=_mock_api(calls, subscriptions=[{"url": leaky, "time": 1793000000000}])
+    )
+    caplog.set_level(logging.WARNING)
+    try:
+        assert await a._start_webhook() is True
+    finally:
+        await a.disconnect()
+
+    reported = [m for m in _warnings(caplog) if "stale.example.net" in m]
+    assert reported, "the foreign entry must still be reported"
+    message = reported[0]
+    for secret in ("s3cr3t", "querysecret", "user:", "@stale", "frag"):
+        assert secret not in message, f"log must not carry {secret!r}"
+    assert "https://stale.example.net/max/webhook" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_time", [10**30, -10**30, "not-a-number", None])
+async def test_unusable_time_never_breaks_startup(monkeypatch, caplog, bad_time):
+    port = _free_port()
+    _documented_env(monkeypatch, port)
+    calls: list = []
+    a = _make_adapter()
+    a._http_client = httpx.AsyncClient(
+        transport=_mock_api(calls, subscriptions=[{"url": FOREIGN_URL, "time": bad_time}])
+    )
+    caplog.set_level(logging.WARNING)
+    try:
+        assert await a._start_webhook() is True
+        assert a._webhook_ready is True
+    finally:
+        await a.disconnect()
+
+    reported = [m for m in _warnings(caplog) if FOREIGN_URL in m]
+    assert reported, "an entry with an unusable time must still be reported"
+    assert "unknown" in reported[0]
+    assert not [c for c in calls if c[0] == "DELETE"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "not-a-number", float("inf"), float("-inf"), 10**30, -10**30, {"a": 1}],
+)
+def test_format_subscription_time_never_raises(value):
+    assert _format_subscription_time(value) == "unknown"
+
+
+def test_format_subscription_time_renders_utc():
+    assert _format_subscription_time(1793000000000).startswith("2026-10-26T")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://stale.example.net/max/webhook", "https://stale.example.net/max/webhook"),
+        (
+            "https://user:s3cr3t@stale.example.net:8443/max/webhook?token=q#frag",
+            "https://stale.example.net:8443/max/webhook",
+        ),
+        ("not-a-url", "[invalid-url]"),
+        ("https:///only-path", "[invalid-url]"),
+    ],
+)
+def test_safe_subscription_url_drops_userinfo_query_and_fragment(raw, expected):
+    assert _safe_subscription_url(raw) == expected
 
 
 @pytest.mark.asyncio

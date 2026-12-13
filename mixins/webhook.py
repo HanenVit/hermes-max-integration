@@ -7,6 +7,7 @@ import socket as _socket
 import time
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -28,15 +29,34 @@ def _is_loopback_host(host: str | None) -> bool:
 
 
 def _format_subscription_time(value: Any) -> str:
-    """Render a subscription's Unix-millisecond ``time`` as UTC ISO-8601."""
+    """Render a subscription's Unix-millisecond ``time`` as UTC ISO-8601.
+
+    Never raises: any unusable value (missing, non-numeric, infinite, out of
+    range) renders as ``unknown`` so a diagnostic can never break startup.
+    """
     try:
         ms = int(value)
-    except (TypeError, ValueError):
-        return "unknown"
-    try:
         return datetime.fromtimestamp(ms / 1000, tz=UTC).isoformat()
-    except (OverflowError, OSError, ValueError):
+    except Exception:  # noqa: BLE001 — a diagnostic must never raise
         return "unknown"
+
+
+def _safe_subscription_url(url: str) -> str:
+    """Render a subscription URL for logs without userinfo, query or fragment.
+
+    ``docs/security.md`` requires URLs in logs to carry neither query nor
+    userinfo; the raw value is still used for the own/foreign comparison.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "[invalid-url]"
+    if not parts.scheme or not host:
+        return "[invalid-url]"
+    netloc = host if port is None else f"{host}:{port}"
+    return f"{parts.scheme}://{netloc}{parts.path or '/'}"
 
 
 def _verify_raw_secret(body: bytes, secret: str, secret_header: str | None) -> bool:
@@ -305,7 +325,13 @@ class WebhookMixin(MaxBaseMixin):
         Read-only by design: nothing is deleted here — removing a subscription
         is an external state change and stays an explicit operator decision
         (long-polling startup is the one place that cleans them, because the
-        two modes are mutually exclusive). Any failure is non-fatal.
+        two modes are mutually exclusive).
+
+        This diagnostic must never affect readiness: every failure is swallowed
+        and only the exception *type* is logged, so no transport text (which may
+        carry a URL) reaches the log. Reported URLs are rendered without
+        userinfo, query and fragment, as ``docs/security.md`` requires; the raw
+        value is used only for the own/foreign comparison.
         """
         try:
             client = self._http_client
@@ -321,27 +347,28 @@ class WebhookMixin(MaxBaseMixin):
                 )
                 return
             payload = resp.json()
+
+            subs = payload.get("subscriptions") if isinstance(payload, dict) else None
+            if not isinstance(subs, list):
+                return
+
+            own = str(self._webhook_url or "").strip()
+            for sub in subs:
+                if not isinstance(sub, dict):
+                    continue
+                url = str(sub.get("url") or "").strip()
+                if not url or url == own:
+                    continue
+                logger.warning(
+                    "MAX: foreign webhook subscription is still registered: %s (created %s). "
+                    "It is not this adapter's endpoint; inspect it and remove it manually "
+                    "if it is no longer yours.",
+                    _safe_subscription_url(url),
+                    _format_subscription_time(sub.get("time")),
+                )
         except Exception as exc:  # noqa: BLE001 — a diagnostic must never break connect()
-            logger.debug("MAX: foreign subscription check skipped (non-fatal): %s", exc)
-            return
-
-        subs = payload.get("subscriptions") if isinstance(payload, dict) else None
-        if not isinstance(subs, list):
-            return
-
-        own = str(self._webhook_url or "").strip()
-        for sub in subs:
-            if not isinstance(sub, dict):
-                continue
-            url = str(sub.get("url") or "").strip()
-            if not url or url == own:
-                continue
-            logger.warning(
-                "MAX: foreign webhook subscription is still registered: %s (created %s). "
-                "It is not this adapter's endpoint; inspect it and remove it manually "
-                "if it is no longer yours.",
-                url,
-                _format_subscription_time(sub.get("time")),
+            logger.debug(
+                "MAX: foreign subscription check skipped (non-fatal): %s", type(exc).__name__
             )
 
     async def _teardown_webhook_server(self) -> None:
