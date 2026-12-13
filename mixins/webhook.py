@@ -5,7 +5,9 @@ import json
 import logging
 import socket as _socket
 import time
+from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -24,6 +26,39 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "[::1]"})
 def _is_loopback_host(host: str | None) -> bool:
     """Return whether *host* is an explicit loopback bind address."""
     return bool(host and str(host).strip().lower() in LOOPBACK_HOSTS)
+
+
+def _format_subscription_time(value: Any) -> str:
+    """Render a subscription's Unix-millisecond ``time`` as UTC ISO-8601.
+
+    Never raises: any unusable value (missing, non-numeric, infinite, out of
+    range) renders as ``unknown`` so a diagnostic can never break startup.
+    """
+    try:
+        ms = int(value)
+        return datetime.fromtimestamp(ms / 1000, tz=UTC).isoformat()
+    except Exception:  # noqa: BLE001 — a diagnostic must never raise
+        return "unknown"
+
+
+def _safe_subscription_url(url: str) -> str:
+    """Render a subscription URL for logs without userinfo, query or fragment.
+
+    ``docs/security.md`` requires URLs in logs to carry neither query nor
+    userinfo; the raw value is still used for the own/foreign comparison.
+    An IPv6 host keeps its brackets, so a host with a port stays unambiguous.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "[invalid-url]"
+    if not parts.scheme or not host:
+        return "[invalid-url]"
+    host = f"[{host}]" if ":" in host else host
+    netloc = host if port is None else f"{host}:{port}"
+    return f"{parts.scheme}://{netloc}{parts.path or '/'}"
 
 
 def _verify_raw_secret(body: bytes, secret: str, secret_header: str | None) -> bool:
@@ -232,6 +267,15 @@ class WebhookMixin(MaxBaseMixin):
         # Start poll loop for draining the queue
         self._poll_task = asyncio.create_task(self._queue_poll_loop())
         self._mark_connected()
+
+        if self._webhook_url:
+            # Read-only and deliberately off the critical path: readiness and
+            # the queue-drain loop must never wait for the subscription list.
+            # The task is tracked like the others, so `_shutdown_transport`
+            # cancels it before the HTTP client is closed.
+            self._foreign_subs_task = asyncio.create_task(self._warn_foreign_subscriptions())
+            self._foreign_subs_task.add_done_callback(self._background_tasks.discard)
+            self._background_tasks.add(self._foreign_subs_task)
         return True
 
     async def _register_webhook(self, secret: str) -> tuple[bool, str, bool]:
@@ -275,6 +319,69 @@ class WebhookMixin(MaxBaseMixin):
 
         logger.info("MAX: webhook registered: %s", self._webhook_url)
         return True, "", False
+
+    async def _warn_foreign_subscriptions(self) -> None:
+        """Log webhook subscriptions that are not this adapter's own endpoint.
+
+        MAX stores a *list* of subscriptions per bot: registering a new URL
+        does not remove an older entry, and an entry whose endpoint stopped
+        answering can stay registered for a long time. Such an entry stays
+        invisible until someone lists the subscriptions, so webhook startup
+        reads the list once and reports every foreign entry.
+
+        Read-only by design: nothing is deleted here — removing a subscription
+        is an external state change and stays an explicit operator decision
+        (long-polling startup is the one place that cleans them, because the
+        two modes are mutually exclusive).
+
+        This diagnostic must never affect readiness: every failure is swallowed
+        and only the exception *type* is logged, so no transport text (which may
+        carry a URL) reaches the log. Reported URLs are rendered without
+        userinfo, query and fragment, as ``docs/security.md`` requires; the raw
+        value is used only for the own/foreign comparison. The whole check is
+        bounded by a single deadline, so a slow API cannot hold the task open.
+        """
+        try:
+            async with asyncio.timeout(5.0):
+                client = self._http_client
+                if client is None:
+                    return
+                resp = await client.get(
+                    f"{MAX_API_BASE}/subscriptions",
+                    timeout=httpx.Timeout(5.0),
+                )
+                if resp.status_code != 200:
+                    logger.debug(
+                        "MAX: foreign subscription check returned HTTP %s", resp.status_code
+                    )
+                    return
+                payload = resp.json()
+
+                subs = payload.get("subscriptions") if isinstance(payload, dict) else None
+                if not isinstance(subs, list):
+                    logger.debug(
+                        "MAX: foreign subscription check found no usable subscription list"
+                    )
+                    return
+
+                own = str(self._webhook_url or "").strip()
+                for sub in subs:
+                    if not isinstance(sub, dict):
+                        continue
+                    url = str(sub.get("url") or "").strip()
+                    if not url or url == own:
+                        continue
+                    logger.warning(
+                        "MAX: foreign webhook subscription is still registered: %s (created %s). "
+                        "It is not this adapter's endpoint; inspect it and remove it manually "
+                        "if it is no longer yours.",
+                        _safe_subscription_url(url),
+                        _format_subscription_time(sub.get("time")),
+                    )
+        except Exception as exc:  # noqa: BLE001 — a diagnostic must never break connect()
+            logger.debug(
+                "MAX: foreign subscription check skipped (non-fatal): %s", type(exc).__name__
+            )
 
     async def _teardown_webhook_server(self) -> None:
         """Stop the aiohttp server, release the port. Idempotent."""

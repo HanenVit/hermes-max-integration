@@ -865,6 +865,7 @@ class MaxAdapter(MediaUploadMixin, TableRendererMixin, ButtonsMixin, CallbackAut
         self._webhook_app: Any = None
         self._message_queue: asyncio.Queue[MessageEvent] = asyncio.Queue(maxsize=self._queue_maxsize)
         self._poll_task: asyncio.Task | None = None
+        self._foreign_subs_task: asyncio.Task | None = None
         self._background_tasks: set[asyncio.Task] = set()
         self._handler_tasks: set[asyncio.Task] = set()
         self._stop: asyncio.Event = asyncio.Event()

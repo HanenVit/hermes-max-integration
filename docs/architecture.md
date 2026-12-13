@@ -33,6 +33,7 @@ Core invokes platform methods. The adapter formats and chunks text, throttles st
 - Public webhooks require HTTPS and a secret; secretless development mode is limited to explicitly allowed loopback.
 - Upload/CDN hostnames and redirects are security boundaries: never forward `Authorization` to an unrelated origin.
 - Polling startup removes discovered webhook subscriptions; inspect them before switching modes, especially if manually created.
+- Webhook startup never deletes a subscription; it reads the list once in a tracked background task and logs every entry whose URL is not the configured endpoint.
 - Cross-platform session access expands authorization scope and must remain opt-in and owner-scoped.
 - Plugin imports must preserve package context; verify loading through the plugin loader, not only from the repository working directory.
 - The table renderer must retain a no-Chromium fallback; install dependencies in the Python environment used by Hermes.
