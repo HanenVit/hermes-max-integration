@@ -5,6 +5,7 @@ import json
 import logging
 import socket as _socket
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -24,6 +25,18 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "[::1]"})
 def _is_loopback_host(host: str | None) -> bool:
     """Return whether *host* is an explicit loopback bind address."""
     return bool(host and str(host).strip().lower() in LOOPBACK_HOSTS)
+
+
+def _format_subscription_time(value: Any) -> str:
+    """Render a subscription's Unix-millisecond ``time`` as UTC ISO-8601."""
+    try:
+        ms = int(value)
+    except (TypeError, ValueError):
+        return "unknown"
+    try:
+        return datetime.fromtimestamp(ms / 1000, tz=UTC).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return "unknown"
 
 
 def _verify_raw_secret(body: bytes, secret: str, secret_header: str | None) -> bool:
@@ -225,6 +238,10 @@ class WebhookMixin(MaxBaseMixin):
                 self._set_fatal_error("webhook_register_failed", reason, retryable=retryable)
                 logger.error("MAX: webhook registration failed, not connected: %s", reason)
                 return False
+            # Read-only: MAX keeps a list of subscriptions, so an endpoint that
+            # is not ours must become visible in the log instead of staying
+            # invisible until an operator lists subscriptions by hand.
+            await self._warn_foreign_subscriptions()
 
         self._webhook_ready = True
         self._webhook_ready_reason = ""
@@ -275,6 +292,57 @@ class WebhookMixin(MaxBaseMixin):
 
         logger.info("MAX: webhook registered: %s", self._webhook_url)
         return True, "", False
+
+    async def _warn_foreign_subscriptions(self) -> None:
+        """Log webhook subscriptions that are not this adapter's own endpoint.
+
+        MAX stores a *list* of subscriptions per bot: registering a new URL
+        does not remove an older entry, and an entry whose endpoint stopped
+        answering can stay registered for a long time. Such an entry stays
+        invisible until someone lists the subscriptions, so webhook startup
+        reads the list once and reports every foreign entry.
+
+        Read-only by design: nothing is deleted here — removing a subscription
+        is an external state change and stays an explicit operator decision
+        (long-polling startup is the one place that cleans them, because the
+        two modes are mutually exclusive). Any failure is non-fatal.
+        """
+        try:
+            client = self._http_client
+            if client is None:
+                return
+            resp = await client.get(
+                f"{MAX_API_BASE}/subscriptions",
+                timeout=httpx.Timeout(5.0),
+            )
+            if resp.status_code != 200:
+                logger.debug(
+                    "MAX: foreign subscription check returned HTTP %s", resp.status_code
+                )
+                return
+            payload = resp.json()
+        except Exception as exc:  # noqa: BLE001 — a diagnostic must never break connect()
+            logger.debug("MAX: foreign subscription check skipped (non-fatal): %s", exc)
+            return
+
+        subs = payload.get("subscriptions") if isinstance(payload, dict) else None
+        if not isinstance(subs, list):
+            return
+
+        own = str(self._webhook_url or "").strip()
+        for sub in subs:
+            if not isinstance(sub, dict):
+                continue
+            url = str(sub.get("url") or "").strip()
+            if not url or url == own:
+                continue
+            logger.warning(
+                "MAX: foreign webhook subscription is still registered: %s (created %s). "
+                "It is not this adapter's endpoint; inspect it and remove it manually "
+                "if it is no longer yours.",
+                url,
+                _format_subscription_time(sub.get("time")),
+            )
 
     async def _teardown_webhook_server(self) -> None:
         """Stop the aiohttp server, release the port. Idempotent."""

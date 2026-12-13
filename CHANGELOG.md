@@ -4,6 +4,8 @@ All notable changes to the hermes-max-integration plugin.
 
 ## [Unreleased]
 
+- **Foreign webhook subscriptions:** webhook startup reads `GET /subscriptions` once after a successful registration and logs a WARNING for every entry whose URL is not the configured endpoint, with its creation time (`unknown` when absent). Read-only: nothing is deleted — removing a subscription stays an explicit operator decision; any list failure is non-fatal and never blocks `connect()`. [Contract](docs/specs/20261213-webhook-foreign-subscriptions.md).
+
 - **Voice after text (`MAX_VOICE_AFTER_TEXT`, default off):** with the flag on the adapter answers Core's auto-TTS probe with False, so the text goes out at once instead of waiting for the whole synthesis, and voices the reply itself in the background (`text_to_speech_tool` → `send_voice`, reply anchor kept, temp file removed). Core keeps the whether-to-speak decision (`/voice`, `voice.auto_tts`, `voice_only` scope); footers, slash-command answers, ledger redeliveries and internal prompts (`send(..., voice_after_text=False)`, e.g. an open clarify question) are not spoken; a TTS/upload failure never touches the delivered text (and, unlike Core, can say so in the chat with `MAX_VOICE_FAILURE_NOTICE=true`, one short plain notice per voice, distinct for a failed synthesis and a failed upload; reason in the log); `disconnect()` cancels pending voices. [Contract](docs/specs/20261201-voice-after-text.md).
 - **Typed destinations:** preserve explicit `chat:` / `user:` namespaces through the public Core parser, including positive chat IDs, without bypassing authorization. [Contract](docs/specs/20261128-typed-destination-parser.md).
 
