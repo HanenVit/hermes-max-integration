@@ -46,6 +46,7 @@ def _safe_subscription_url(url: str) -> str:
 
     ``docs/security.md`` requires URLs in logs to carry neither query nor
     userinfo; the raw value is still used for the own/foreign comparison.
+    An IPv6 host keeps its brackets, so a host with a port stays unambiguous.
     """
     try:
         parts = urlsplit(url)
@@ -55,6 +56,7 @@ def _safe_subscription_url(url: str) -> str:
         return "[invalid-url]"
     if not parts.scheme or not host:
         return "[invalid-url]"
+    host = f"[{host}]" if ":" in host else host
     netloc = host if port is None else f"{host}:{port}"
     return f"{parts.scheme}://{netloc}{parts.path or '/'}"
 
@@ -357,6 +359,9 @@ class WebhookMixin(MaxBaseMixin):
 
                 subs = payload.get("subscriptions") if isinstance(payload, dict) else None
                 if not isinstance(subs, list):
+                    logger.debug(
+                        "MAX: foreign subscription check found no usable subscription list"
+                    )
                     return
 
                 own = str(self._webhook_url or "").strip()

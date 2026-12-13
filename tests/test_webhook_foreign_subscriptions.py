@@ -71,7 +71,7 @@ def _mock_api(calls, *, subscriptions=None, list_response=None):
 
 
 def _warnings(caplog) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
 
 
 async def _start_and_settle(a):
@@ -111,6 +111,9 @@ async def test_foreign_subscription_is_reported_and_kept(monkeypatch, caplog):
     assert [c for c in calls if c[0] == "GET"] == [
         ("GET", "https://platform-api2.max.ru/subscriptions")
     ], "exactly one GET /subscriptions must follow the registration POST"
+    assert [c[0] for c in calls if c[1].endswith("/subscriptions")] == ["POST", "GET"], (
+        "the list must be read after the registration POST, never before"
+    )
 
 
 @pytest.mark.asyncio
@@ -253,13 +256,21 @@ async def test_check_never_delays_readiness(monkeypatch):
     transport = _SlowListTransport()
     a = _make_adapter()
     a._http_client = httpx.AsyncClient(transport=transport)
+    task = None
     try:
         assert await asyncio.wait_for(a._start_webhook(), timeout=3.0) is True
         assert a._webhook_ready is True, "readiness must not wait for the check"
+        task = a._foreign_subs_task
+        assert task is not None and not task.done(), "the check must still be pending"
+        for _ in range(200):
+            if ("GET", "/subscriptions") in transport.seen:
+                break
+            await asyncio.sleep(0.01)
+        assert ("GET", "/subscriptions") in transport.seen, "the check must actually start"
     finally:
         await a.disconnect()
 
-    assert ("POST", "/subscriptions") in transport.seen
+    assert task is not None and task.done(), "shutdown must cancel the pending check"
     assert not any(method == "DELETE" for method, _ in transport.seen)
 
 
@@ -282,6 +293,10 @@ def test_format_subscription_time_renders_utc():
         (
             "https://user:s3cr3t@stale.example.net:8443/max/webhook?token=q#frag",
             "https://stale.example.net:8443/max/webhook",
+        ),
+        (
+            "https://user:s3cr3t@[2001:db8::1]:8443/max/webhook?token=q#frag",
+            "https://[2001:db8::1]:8443/max/webhook",
         ),
         ("not-a-url", "[invalid-url]"),
         ("https:///only-path", "[invalid-url]"),
