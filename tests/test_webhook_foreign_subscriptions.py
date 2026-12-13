@@ -239,11 +239,18 @@ class _SlowListTransport(httpx.AsyncBaseTransport):
 
     def __init__(self) -> None:
         self.seen: list[tuple[str, str]] = []
+        self.list_started = asyncio.Event()
+        self.list_cancelled = asyncio.Event()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self.seen.append((request.method, request.url.path))
         if request.method == "GET":
-            await asyncio.sleep(30)
+            self.list_started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                self.list_cancelled.set()
+                raise
             return httpx.Response(200, json={"subscriptions": []})
         return httpx.Response(200, json={"success": True})
 
@@ -262,15 +269,14 @@ async def test_check_never_delays_readiness(monkeypatch):
         assert a._webhook_ready is True, "readiness must not wait for the check"
         task = a._foreign_subs_task
         assert task is not None and not task.done(), "the check must still be pending"
-        for _ in range(200):
-            if ("GET", "/subscriptions") in transport.seen:
-                break
-            await asyncio.sleep(0.01)
-        assert ("GET", "/subscriptions") in transport.seen, "the check must actually start"
+        await asyncio.wait_for(transport.list_started.wait(), timeout=2.0)
+        assert not task.done(), "the GET must still be in flight at shutdown"
     finally:
-        await a.disconnect()
+        # Shorter than the diagnostic's own 5 s deadline: waiting it out is a failure.
+        await asyncio.wait_for(a.disconnect(), timeout=3.0)
 
-    assert task is not None and task.done(), "shutdown must cancel the pending check"
+    assert task is not None and task.cancelled(), "shutdown must cancel the pending check"
+    assert transport.list_cancelled.is_set(), "cancellation must reach the in-flight GET"
     assert not any(method == "DELETE" for method, _ in transport.seen)
 
 
